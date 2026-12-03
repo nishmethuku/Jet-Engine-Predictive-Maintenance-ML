@@ -165,6 +165,61 @@ static void run(const Model& m, Fn fn, const std::vector<float>& X, std::vector<
     for (auto& th : pool) th.join();
 }
 
+#ifdef __AVX2__
+// Batched: each of the 8 SIMD lanes is a different window. Four gate rows are
+// computed together so their accumulators stay in registers.
+static void forward8(const Model& m, const float* windows, float* out) {
+    __m256 h[2][H], c[2][H], g[G], x0[F];
+    for (int i = 0; i < 2; ++i)
+        for (int k = 0; k < H; ++k) h[i][k] = c[i][k] = _mm256_setzero_ps();
+    const __m256i stride = _mm256_setr_epi32(0, T * F, 2 * T * F, 3 * T * F, 4 * T * F, 5 * T * F, 6 * T * F, 7 * T * F);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < F; ++k) x0[k] = _mm256_i32gather_ps(windows + t * F + k, stride, 4);
+        const __m256* x = x0;
+        for (int i = 0; i < 2; ++i) {
+            const Layer& l = m.l[i];
+            for (int r = 0; r < G; r += 4) {
+                __m256 a[4];
+                for (int j = 0; j < 4; ++j) a[j] = _mm256_set1_ps(l.bias[r + j]);
+                auto add = [&](const std::vector<float>& w, const __m256* v, int cols) {
+                    for (int k = 0; k < cols; ++k)
+                        for (int j = 0; j < 4; ++j) a[j] = _mm256_fmadd_ps(_mm256_broadcast_ss(&w[(r + j) * cols + k]), v[k], a[j]);
+                };
+                add(l.wih, x, l.in);
+                add(l.whh, h[i], H);
+                for (int j = 0; j < 4; ++j) g[r + j] = a[j];
+            }
+            for (int k = 0; k < H; ++k) {
+                c[i][k] = _mm256_fmadd_ps(sigmoid8(g[H + k]), c[i][k], _mm256_mul_ps(sigmoid8(g[k]), tanh8(g[2 * H + k])));
+                h[i][k] = _mm256_mul_ps(sigmoid8(g[3 * H + k]), tanh8(c[i][k]));
+            }
+            x = h[i];
+        }
+    }
+    __m256 y = _mm256_set1_ps(m.head_bias);
+    for (int k = 0; k < H; ++k) y = _mm256_fmadd_ps(_mm256_set1_ps(m.head[k]), h[1][k], y);
+    _mm256_storeu_ps(out, y);
+}
+#endif
+
+static void run_batched(const Model& m, const std::vector<float>& X, std::vector<float>& out, unsigned threads) {
+    const size_t n = out.size(), blocks = n / 8;
+    auto work = [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i) {
+#ifdef __AVX2__
+            forward8(m, X.data() + i * 8 * T * F, out.data() + i * 8);
+#else
+            for (size_t j = i * 8; j < i * 8 + 8; ++j) out[j] = forward<gates_naive, cell_scalar>(m, X.data() + j * T * F);
+#endif
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work, blocks * t / threads, blocks * (t + 1) / threads);
+    work(0, blocks / threads);
+    for (auto& th : pool) th.join();
+    for (size_t j = blocks * 8; j < n; ++j) out[j] = forward<gates_blocked, cell_simd>(m, X.data() + j * T * F);
+}
+
 static double rmse(const std::vector<float>& p, const std::vector<float>& y) {
     double s = 0;
     for (size_t i = 0; i < p.size(); ++i) {
@@ -184,12 +239,14 @@ int main(int argc, char** argv) {
     read(f, X, size_t(n) * T * F); read(f, y, n); read(f, ref, n);
 
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    struct Case { const char* name; Fn fn; unsigned threads; };
+    struct Case { const char* name; Fn fn; unsigned threads; };  // fn == nullptr: batched
     const Case cases[] = {{"naive, 1 thread", forward<gates_naive, cell_scalar>, 1},
                           {"SIMD matmul", forward<gates_simd, cell_scalar>, 1},
                           {"+ SIMD activations", forward<gates_simd, cell_simd>, 1},
                           {"+ register blocking", forward<gates_blocked, cell_simd>, 1},
-                          {"+ all threads", forward<gates_blocked, cell_simd>, cores}};
+                          {"+ all threads", forward<gates_blocked, cell_simd>, cores},
+                          {"batched x8, 1 thread", nullptr, 1},
+                          {"batched x8, threads", nullptr, cores}};
     std::printf("windows=%d threads=%u PyTorch RMSE=%.4f\n", n, cores, rmse(ref, y));
     bool ok = true;
     for (const auto& k : cases) {
@@ -197,7 +254,8 @@ int main(int argc, char** argv) {
         std::vector<double> secs;
         for (int rep = 0; rep < 5; ++rep) {
             const auto a = std::chrono::steady_clock::now();
-            run(m, k.fn, X, out, k.threads);
+            if (k.fn) run(m, k.fn, X, out, k.threads);
+            else run_batched(m, X, out, k.threads);
             secs.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count());
         }
         std::sort(secs.begin(), secs.end());
